@@ -154,6 +154,15 @@ PARENTS_MIXAMO = {
     "RightToeBase": "RightFoot",
 }
 
+FINGER_CHAINS = {
+    "Thumb": ("thumb_cmc", "thumb_mcp", "thumb_ip", "thumb_tip"),
+    "Index": ("index_finger_mcp", "index_finger_pip", "index_finger_dip", "index_finger_tip"),
+    "Middle": ("middle_finger_mcp", "middle_finger_pip", "middle_finger_dip", "middle_finger_tip"),
+    "Ring": ("ring_finger_mcp", "ring_finger_pip", "ring_finger_dip", "ring_finger_tip"),
+    "Pinky": ("pinky_mcp", "pinky_pip", "pinky_dip", "pinky_tip"),
+}
+FINGER_TIP_POSITION_KEYS = {}
+
 PARENTS = dict(PARENTS_MIXAMO)
 CHILDREN = {}
 CHANNEL_JOINTS = []
@@ -168,16 +177,46 @@ def make_children(parents):
     return children
 
 
-def set_rig_preset(preset):
+def hierarchy_order(root, children):
+    """Return BVH channel order, which must match hierarchy write order."""
+    ordered = []
+
+    def visit(joint):
+        ordered.append(joint)
+        for child in children[joint]:
+            visit(child)
+
+    visit(root)
+    return ordered
+
+
+def add_mixamo_finger_bones(parents):
+    for side in ("Left", "Right"):
+        finger_root = f"{side}HandFingerRoot"
+        parents[finger_root] = f"{side}Hand"
+        for finger in FINGER_CHAINS:
+            names = [f"{side}Hand{finger}{index}" for index in range(1, 4)]
+            parents[names[0]] = finger_root
+            parents[names[1]] = names[0]
+            parents[names[2]] = names[1]
+            FINGER_TIP_POSITION_KEYS[names[2]] = f"_{side.lower()}_hand_{finger.lower()}_tip"
+
+
+def set_rig_preset(preset, add_fingers=False):
     global PARENTS, CHILDREN, CHANNEL_JOINTS
+    FINGER_TIP_POSITION_KEYS.clear()
     if preset == "simple":
+        if add_fingers:
+            raise ValueError("Detailed finger output requires the mixamo rig preset.")
         PARENTS = dict(PARENTS_SIMPLE)
     elif preset == "mixamo":
         PARENTS = dict(PARENTS_MIXAMO)
+        if add_fingers:
+            add_mixamo_finger_bones(PARENTS)
     else:
         raise ValueError(f"Unknown rig preset: {preset}")
     CHILDREN = make_children(PARENTS)
-    CHANNEL_JOINTS = list(PARENTS.keys())
+    CHANNEL_JOINTS = hierarchy_order("Hips", CHILDREN)
 
 
 set_rig_preset("mixamo")
@@ -683,6 +722,18 @@ def build_intermediate_positions(frame, com_blend=0.75):
         "_right_ear": point(frame, ["right_ear", "face_right_ear"]),
     }
 
+    for side in ("Left", "Right"):
+        landmark_side = side.lower()
+        positions[f"{side}HandFingerRoot"] = positions[f"{side}HandEnd"]
+        for finger, landmarks in FINGER_CHAINS.items():
+            for index, landmark in enumerate(landmarks[:3], start=1):
+                positions[f"{side}Hand{finger}{index}"] = point(
+                    frame, [f"{landmark_side}_hand_{landmark}"]
+                )
+            positions[f"_{landmark_side}_hand_{finger.lower()}_tip"] = point(
+                frame, [f"{landmark_side}_hand_{landmarks[3]}"]
+            )
+
     missing = [joint for joint in PARENTS if positions.get(joint) is None]
     if missing:
         raise ValueError(f"Missing required landmarks for joints: {', '.join(missing)}")
@@ -945,11 +996,23 @@ def compute_world_rotations(positions, offsets, rest_positions, use_torso_frame=
             world_rot[joint] = rotation_matrix_from_vectors(rest_vec, current_vec)
             continue
 
+        if joint in {"LeftHandFingerRoot", "RightHandFingerRoot"}:
+            hand_name = joint.removesuffix("FingerRoot")
+            world_rot[joint] = world_rot[hand_name]
+            continue
+
         if joint in {"LeftFoot", "RightFoot"}:
             side = "left" if joint.startswith("Left") else "right"
             rest_foot = foot_basis(rest_positions, side)
             current_foot = foot_basis(positions, side)
             world_rot[joint] = rotation_from_bases(rest_foot, current_foot)
+            continue
+
+        tip_key = FINGER_TIP_POSITION_KEYS.get(joint)
+        if tip_key is not None:
+            rest_vec = rest_positions[tip_key] - rest_positions[joint]
+            current_vec = positions[tip_key] - positions[joint]
+            world_rot[joint] = rotation_matrix_from_vectors(rest_vec, current_vec)
             continue
 
         child = representative_child[joint]
@@ -1008,6 +1071,15 @@ def compute_end_site_offsets(offsets, rest_positions=None, scale=0.25):
             and rest_positions.get(f"{joint}End") is not None
         ):
             end_offsets[joint] = rest_positions[f"{joint}End"] - rest_positions[joint]
+        elif (
+            rest_positions is not None
+            and joint in FINGER_TIP_POSITION_KEYS
+            and rest_positions.get(FINGER_TIP_POSITION_KEYS[joint]) is not None
+        ):
+            end_offsets[joint] = (
+                rest_positions[FINGER_TIP_POSITION_KEYS[joint]]
+                - rest_positions[joint]
+            )
         elif joint == "Head":
             # Match the inspected Mixamo rig's head-to-leg proportion.
             end_offsets[joint] = parent_offset * 1.3
@@ -1362,14 +1434,14 @@ def main():
     parser.add_argument("--joint-limit-mode", choices=["soft", "hold", "off"], default="soft", help="soft compresses excessive local rotation toward the parent; hold reuses the previous valid value.")
     parser.add_argument("--joint-limit-soft-start", type=float, default=0.7, help="Ratio of the max angle where soft compression starts.")
     parser.add_argument("--max-limited-joint-delta", type=float, default=35.0, help="Maximum per-frame Euler change for limited wrist/ankle joints. Use 0 to disable.")
-    parser.add_argument("--add-fingers", action="store_true", help="Reserved for future detailed finger BVH output.")
+    parser.add_argument("--add-fingers", action="store_true", help="Add Mixamo finger chains from the hand landmark files.")
 
     parser.add_argument("--debug-summary", action="store_true")
     parser.add_argument("--dump-joint-map")
     parser.add_argument("--preview-first-frame")
 
     args = parser.parse_args()
-    set_rig_preset(args.rig_preset)
+    set_rig_preset(args.rig_preset, add_fingers=args.add_fingers)
 
     frames = []
     files = {

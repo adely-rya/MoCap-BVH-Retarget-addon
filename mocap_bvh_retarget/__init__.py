@@ -1,13 +1,14 @@
 bl_info = {
     "name": "MoCap BVH Retarget",
     "author": "OpenAI",
-    "version": (0, 3, 1),
+    "version": (0, 4, 6),
     "blender": (4, 0, 0),
     "location": "3D Viewport > Sidebar > MoCap Retarget",
     "description": "Generate a BVH from FreeMoCap NPY files and retarget it",
     "category": "Animation",
 }
 
+import importlib
 import sys
 import traceback
 from pathlib import Path
@@ -34,6 +35,12 @@ RETARGET_GROUP_SUFFIXES = {
     "right_arm": {"RightShoulder", "RightArm", "RightForeArm", "RightHand"},
     "left_leg": {"LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToe", "LeftToeBase"},
     "right_leg": {"RightUpLeg", "RightLeg", "RightFoot", "RightToe", "RightToeBase"},
+    "fingers": {
+        f"{side}Hand{finger}{index}"
+        for side in ("Left", "Right")
+        for finger in ("Thumb", "Index", "Middle", "Ring", "Pinky")
+        for index in range(1, 5)
+    },
 }
 
 
@@ -94,6 +101,11 @@ class MOCAPRETARGET_Properties(bpy.types.PropertyGroup):
     retarget_right_arm: BoolProperty(name="右腕", default=True)
     retarget_left_leg: BoolProperty(name="左足", default=True)
     retarget_right_leg: BoolProperty(name="右足", default=True)
+    retarget_fingers: BoolProperty(
+        name="指を生成・リターゲット",
+        description="ソース生成時に指ボーンを追加し、リターゲット時に指の動きも転送します",
+        default=False,
+    )
     status: StringProperty(name="状態", default="入力フォルダーを選択してください")
 
 
@@ -129,8 +141,11 @@ def discover_inputs(folder):
     return files
 
 
-def generate_bvh(files, output_path, start_frame=0, end_frame=-1):
+def generate_bvh(files, output_path, start_frame=0, end_frame=-1, add_fingers=False):
     from . import converter
+    # Blender keeps imported package modules alive when an add-on is updated.
+    # Reload here so source generation never calls an older converter module.
+    converter = importlib.reload(converter)
 
     argv = [
         "converter.py",
@@ -142,6 +157,8 @@ def generate_bvh(files, output_path, start_frame=0, end_frame=-1):
         "--start-frame", str(start_frame),
         "--end-frame", str(end_frame),
     ]
+    if add_fingers:
+        argv.append("--add-fingers")
     for option, key in (
         ("--left-hand", "left_hand"),
         ("--right-hand", "right_hand"),
@@ -205,6 +222,7 @@ def enabled_retarget_suffixes(props):
         ("retarget_right_arm", "right_arm"),
         ("retarget_left_leg", "left_leg"),
         ("retarget_right_leg", "right_leg"),
+        ("retarget_fingers", "fingers"),
     ):
         if getattr(props, prop_name):
             enabled.update(RETARGET_GROUP_SUFFIXES[group_name])
@@ -239,11 +257,25 @@ class MOCAPRETARGET_OT_generate_source(bpy.types.Operator):
                 raise ValueError(
                     "終了フレームは開始フレーム以上、または-1にしてください"
                 )
+            if props.retarget_fingers:
+                missing_hands = [
+                    label for label, key in (
+                        ("左手", "left_hand"),
+                        ("右手", "right_hand"),
+                    )
+                    if files[key] is None
+                ]
+                if missing_hands:
+                    raise ValueError(
+                        "指を含めるには左右の手NPYが必要です（不足: "
+                        + "、".join(missing_hands) + "）"
+                    )
             generate_bvh(
                 files,
                 output_path,
                 start_frame=props.start_frame,
                 end_frame=props.end_frame,
+                add_fingers=props.retarget_fingers,
             )
 
             before = set(context.scene.objects)
@@ -340,6 +372,9 @@ class MOCAPRETARGET_OT_retarget(bpy.types.Operator):
 
     def execute(self, context):
         from . import retarget_core
+        # See generate_bvh(): use the files from the currently installed
+        # add-on even when Blender has cached a previous module version.
+        retarget_core = importlib.reload(retarget_core)
 
         props = context.scene.mocap_retarget
         folder = Path(bpy.path.abspath(props.input_folder)).resolve()
@@ -353,6 +388,7 @@ class MOCAPRETARGET_OT_retarget(bpy.types.Operator):
         retarget_core.LEG_SENSITIVITY = props.leg_sensitivity / 100.0
         retarget_core.ACTION_NAME = "MoCap_Retargeted"
         retarget_core.ENABLED_BONE_SUFFIXES = enabled_retarget_suffixes(props)
+        retarget_core.REQUIRE_FINGER_MAPPING = props.retarget_fingers
         if not retarget_core.ENABLED_BONE_SUFFIXES:
             self.report({"ERROR"}, "リターゲット対象を1つ以上選択してください")
             return {"CANCELLED"}
@@ -425,6 +461,7 @@ class MOCAPRETARGET_PT_panel(bpy.types.Panel):
         row = box.row(align=True)
         row.prop(props, "start_frame")
         row.prop(props, "end_frame")
+        box.prop(props, "retarget_fingers")
         box.operator("mocap_retarget.generate_source", icon="ARMATURE_DATA")
 
         box = layout.box()

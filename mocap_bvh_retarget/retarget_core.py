@@ -1,4 +1,5 @@
 import math
+import re
 import traceback
 from pathlib import Path
 
@@ -19,6 +20,17 @@ NECK_SENSITIVITY = 1.0
 ARM_SENSITIVITY = 1.0
 LEG_SENSITIVITY = 1.0
 ENABLED_BONE_SUFFIXES = None
+REQUIRE_FINGER_MAPPING = False
+
+FINGER_BONE_SUFFIXES = {
+    f"{side}Hand{finger}{index}"
+    for side in ("Left", "Right")
+    for finger in ("Thumb", "Index", "Middle", "Ring", "Pinky")
+    for index in range(1, 4)
+}
+FINGER_SUFFIX_PATTERN = re.compile(
+    r"^(Left|Right)Hand(Thumb|Index|Middle|Ring|Pinky)([1-3])$"
+)
 
 # True: ターゲットの既存Actionを外し、新しいActionへベイクします。
 # False: 現在のActionへキーを追加します。
@@ -134,6 +146,23 @@ def build_bone_mapping(source, target):
 
     mapping = {}
     for source_bone in source.pose.bones:
+        source_suffix = bone_suffix(source_bone.name)
+        finger_match = FINGER_SUFFIX_PATTERN.match(source_suffix)
+        if finger_match is not None:
+            side, finger, index_text = finger_match.groups()
+            # Some character rigs have an extra palm/metacarpal bone at
+            # index 1. When index 4 exists, map the three tracked phalanges
+            # onto 2/3/4 and leave index 1 in its neutral pose.
+            fourth_suffix = f"{side}Hand{finger}4"
+            if fourth_suffix in target_by_suffix:
+                shifted_suffix = (
+                    f"{side}Hand{finger}{int(index_text) + 1}"
+                )
+                candidates = target_by_suffix.get(shifted_suffix, [])
+                if len(candidates) == 1:
+                    mapping[source_bone.name] = candidates[0]
+                    continue
+
         if target.pose.bones.get(source_bone.name):
             mapping[source_bone.name] = source_bone.name
             continue
@@ -267,7 +296,9 @@ def root_source_names(source, mapping):
     roots = []
     for source_name in mapping:
         parent = source.pose.bones[source_name].parent
-        if parent is None or parent.name not in mapped:
+        while parent is not None and parent.name not in mapped:
+            parent = parent.parent
+        if parent is None:
             roots.append(source_name)
     return roots
 
@@ -293,6 +324,13 @@ def key_rotation(pose_bone, frame):
     )
 
 
+def set_local_rotation(pose_bone, quaternion):
+    pose_bone.rotation_mode = "QUATERNION"
+    pose_bone.location = Vector((0.0, 0.0, 0.0))
+    pose_bone.scale = Vector((1.0, 1.0, 1.0))
+    pose_bone.rotation_quaternion = quaternion.normalized()
+
+
 def set_linear_interpolation(action):
     for curve in action.fcurves:
         for keyframe in curve.keyframe_points:
@@ -310,6 +348,34 @@ def main(log):
     source = get_armature(SOURCE_ARMATURE_NAME)
     target = get_armature(TARGET_ARMATURE_NAME)
     mapping = build_bone_mapping(source, target)
+    if REQUIRE_FINGER_MAPPING:
+        source_fingers = {
+            bone_suffix(bone.name)
+            for bone in source.pose.bones
+            if bone_suffix(bone.name) in FINGER_BONE_SUFFIXES
+        }
+        if source_fingers != FINGER_BONE_SUFFIXES:
+            missing_source = sorted(FINGER_BONE_SUFFIXES - source_fingers)
+            raise RuntimeError(
+                "現在のソースアーマーに指ボーンがありません"
+                f"（検出 {len(source_fingers)}/30）。"
+                "「指」をONにした状態で「ソースアーマー出力」を再実行し、"
+                "生成された新しいソースを使用してください。不足: "
+                + ", ".join(missing_source)
+            )
+        mapped_fingers = {
+            bone_suffix(source_name)
+            for source_name, target_name in mapping.items()
+            if bone_suffix(source_name) in FINGER_BONE_SUFFIXES
+        }
+        missing_fingers = sorted(FINGER_BONE_SUFFIXES - mapped_fingers)
+        if missing_fingers:
+            raise RuntimeError(
+                "ターゲットの指ボーンをMixamo名で対応付けできませんでした。"
+                f"対応 {len(mapped_fingers)}/30、不足: "
+                + ", ".join(missing_fingers)
+                + "。inspect_target_finger_bones.pyでターゲット名を確認してください。"
+            )
 
     # Parents must be evaluated before their children.
     ordered_mapping = sorted(
@@ -319,6 +385,26 @@ def main(log):
     all_mapped_target_names = {
         target_name for _, target_name in ordered_mapping
     }
+    if REQUIRE_FINGER_MAPPING:
+        # The first bone in four-bone finger rigs is a palm/metacarpal bone.
+        # It has no tracked source counterpart and must remain neutral.
+        for side in ("Left", "Right"):
+            for finger in ("Thumb", "Index", "Middle", "Ring", "Pinky"):
+                name = next(
+                    (
+                        bone.name
+                        for bone in target.pose.bones
+                        if bone_suffix(bone.name)
+                        == f"{side}Hand{finger}1"
+                        and target.pose.bones.get(
+                            bone.name.rsplit(":", 1)[0]
+                            + f":{side}Hand{finger}4"
+                        )
+                    ),
+                    None,
+                )
+                if name is not None:
+                    all_mapped_target_names.add(name)
     enabled_target_names = {
         target_name for _, target_name in ordered_mapping
         if bone_is_enabled(target_name)
@@ -341,10 +427,19 @@ def main(log):
     # makes e.g. a source "raise arm" rotation act around the target's backward
     # axis when the two armatures use different object/rest coordinate systems.
     rest_conversions = {}
+    finger_local_axis_conversions = {}
     for source_name, target_name in ordered_mapping:
         source_rest = rest_matrix_world(source, source_name)
         target_rest = rest_matrix_world(target, target_name)
         rest_conversions[source_name] = target_rest @ source_rest.inverted_safe()
+        if bone_suffix(source_name) in FINGER_BONE_SUFFIXES:
+            # Convert rotation axes from the source bone-local frame into the
+            # target bone-local frame. Finger motion must remain local so it
+            # inherits the already-retargeted wrist and parent finger motion.
+            finger_local_axis_conversions[source_name] = (
+                target_rest.to_quaternion().inverted()
+                @ source_rest.to_quaternion()
+            ).normalized()
 
     log.extend([
         "RETARGET BVH RESULT",
@@ -568,6 +663,21 @@ def main(log):
 
         for source_name, target_name in ordered_mapping:
             if not bone_is_enabled(target_name):
+                continue
+            if source_name in finger_local_axis_conversions:
+                source_delta = source.pose.bones[
+                    source_name
+                ].matrix_basis.to_quaternion().normalized()
+                axis_conversion = finger_local_axis_conversions[source_name]
+                target_delta = (
+                    axis_conversion
+                    @ source_delta
+                    @ axis_conversion.inverted()
+                ).normalized()
+                target_bone = target.pose.bones[target_name]
+                set_local_rotation(target_bone, target_delta)
+                bpy.context.view_layer.update()
+                key_rotation(target_bone, frame)
                 continue
             source_pose = pose_matrix_world(source, source_name)
             if source_name in initial_direction_calibrations:
